@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.sailproxy.VpnControl
+Exec=/usr/libexec/harbour-sailproxy/sp-vpn-broker
+User=root
+SystemdService=sailproxy-vpn-broker.service

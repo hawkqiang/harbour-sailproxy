@@ -1,0 +1,360 @@
+#!/bin/sh
+# SailProxy ConnMan VPN task runner (spawned by connman-vpnd as uid=0).
+# Validates staged config, arms per-uid PBR (fail-closed), runs runtime gate,
+# notifies ConnMan READY, monitors physical uplink switches, and restores cleanly.
+set -u
+umask 077
+
+RUN_DIR=/run/sailproxy
+CORE_DIR=$RUN_DIR/core
+LOG=$RUN_DIR/task.log
+IP=/usr/sbin/ip
+BUSCTL=/usr/bin/busctl
+HANDOVER=/usr/libexec/harbour-sailproxy/sp-handover
+CORE_BIN=/usr/libexec/harbour-sailproxy/mihomo
+GEODATA_SYS=/usr/share/harbour-sailproxy/geodata
+TABLE=251
+PREF_LOOKUP=10010
+PREF_BLOCK=10011
+
+mkdir -p "$RUN_DIR" || exit 1
+[ ! -L "$RUN_DIR" ] && [ "$(stat -c '%u' "$RUN_DIR")" = 0 ] || exit 1
+# The dedicated core must be able to traverse the parent, not list or write it.
+chmod 0711 "$RUN_DIR" || exit 1
+exec 8>"$RUN_DIR/session.lock"
+flock -n 8 || exit 1
+: > "$LOG"
+chmod 0600 "$LOG"
+exec >>"$LOG" 2>&1
+
+log() { echo "$(date '+%T') [$$] $*"; }
+log "task-start iface=[${1:-}] stage=[${2:-}] uid=$(id -u) bus=[${CONNMAN_BUSNAME:-}] path=[${CONNMAN_PATH:-}]"
+
+IFACE=${1:-}
+STAGE=${2:-}
+CORE_PID=
+MON_PID=
+PHY_DEV=
+PHY_GW=
+CLEANED=0
+OWN_LOOKUP=0
+OWN_BLOCK4=0
+OWN_BLOCK6=0
+OWN_ROUTE=0
+RPF_UNIT="sailproxy-rpf-$$.service"
+TASK_STARTED=$(awk '{print $22}' "/proc/$$/stat")
+
+stop_rpf() { /usr/bin/systemctl stop "$RPF_UNIT" 2>/dev/null || true; }
+start_rpf() {
+  /usr/bin/systemd-run --quiet --collect --unit="$RPF_UNIT" --service-type=notify \
+    -p NotifyAccess=all -p TimeoutStartSec=5s -p TimeoutStopSec=5s \
+    /usr/libexec/harbour-sailproxy/sp-rpf-guard "$1" "$$" "$TASK_STARTED"
+}
+
+case "$IFACE" in
+  vpn[0-9]|vpn[0-9][0-9]) ;;
+  *) log "FATAL invalid iface $IFACE"; exit 90 ;;
+esac
+
+[ -n "$STAGE" ] || { log "FATAL missing stage dir"; exit 91; }
+[ ! -L "$STAGE" ] && [ -d "$STAGE" ] || { log "FATAL stage not real dir: $STAGE"; exit 91; }
+
+STAGE_UID=$(stat -c '%u' "$STAGE" 2>/dev/null || echo 0)
+STAGE_MODE=$(stat -c '%a' "$STAGE" 2>/dev/null || echo 0)
+[ "$STAGE_UID" -ge 100000 ] 2>/dev/null || { log "FATAL invalid stage owner uid=$STAGE_UID"; exit 91; }
+[ "$STAGE_MODE" = "700" ] || { log "FATAL invalid stage mode=$STAGE_MODE"; exit 91; }
+
+CFG_IN="$STAGE/config.yaml"
+[ ! -L "$CFG_IN" ] && [ -f "$CFG_IN" ] || { log "FATAL config.yaml missing or symlink"; exit 92; }
+CFG_UID=$(stat -c '%u' "$CFG_IN" 2>/dev/null || echo 0)
+CFG_SIZE=$(stat -c '%s' "$CFG_IN" 2>/dev/null || echo 0)
+[ "$CFG_UID" = "$STAGE_UID" ] || { log "FATAL config.yaml owner mismatch"; exit 92; }
+[ "$CFG_SIZE" -gt 0 ] && [ "$CFG_SIZE" -le 16777216 ] || { log "FATAL config.yaml size=$CFG_SIZE"; exit 92; }
+
+CUID=$(id -u sailproxy-core 2>/dev/null || true)
+CGID=$(id -g sailproxy-core 2>/dev/null || true)
+[ -n "$CUID" ] && [ -n "$CGID" ] || { log "FATAL sailproxy-core user missing"; exit 93; }
+
+[ ! -L "$CORE_BIN" ] && [ -x "$CORE_BIN" ] || { log "FATAL core binary missing"; exit 94; }
+[ ! -L "$HANDOVER" ] && [ -x "$HANDOVER" ] || { log "FATAL handover binary missing"; exit 94; }
+
+# Detect current active physical IPv4 uplink (prefer non-vpn route in main, fallback to ConnMan services)
+detect_uplink() {
+  # Output format: "<dev> <gw_or_empty>"
+  local line dev gw
+  line=$($IP -4 route show default table main 2>/dev/null | awk '
+    !/dev vpn/ {
+      d=""; g="";
+      for (i=1; i<=NF; i++) {
+        if ($i=="dev") d=$(i+1);
+        if ($i=="via") g=$(i+1);
+      }
+      if (d != "") { print d, g; exit }
+    }')
+  if [ -n "$line" ]; then
+    echo "$line"
+    return 0
+  fi
+  # While VPN holds main default, query ConnMan for online/ready physical service
+  $BUSCTL --timeout=3 call net.connman / net.connman.Manager GetServices 2>/dev/null | \
+    python3 -c '
+import sys, re
+txt = sys.stdin.read()
+# Split into service blocks
+parts = re.split(r"\"(/net/connman/service/[^\"]+)\"", txt)
+best_dev, best_gw, best_pri = "", "", 99
+for i in range(1, len(parts), 2):
+    path, body = parts[i], parts[i+1]
+    if "/service/vpn_" in path:
+        continue
+    m_st = re.search(r"\"State\"\s+s\s+\"([^\"]+)\"", body)
+    st = m_st.group(1) if m_st else ""
+    if st not in ("online", "ready"):
+        continue
+    pri = 0 if st == "online" else 1
+    m_dev = re.search(r"\"Interface\"\s+s\s+\"([^\"]+)\"", body)
+    m_gw = re.search(r"\"Gateway\"\s+s\s+\"([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\"", body)
+    dev = m_dev.group(1) if m_dev else ""
+    gw = m_gw.group(1) if m_gw else ""
+    if dev and pri < best_pri:
+        best_dev, best_gw, best_pri = dev, gw, pri
+if best_dev:
+    print(best_dev, best_gw)
+' 2>/dev/null
+}
+
+apply_pbr_route() {
+  local dev="$1" gw="$2"
+  local action=${3:-replace}
+  if [ -z "$dev" ]; then
+    $IP -4 route del default table "$TABLE" proto 186 2>/dev/null || true
+    return 0
+  fi
+  if [ -n "$gw" ]; then
+    $IP -4 route "$action" default via "$gw" dev "$dev" table "$TABLE" proto 186 || return 1
+  else
+    $IP -4 route "$action" default dev "$dev" table "$TABLE" proto 186 || return 1
+  fi
+  log "PBR table $TABLE set dev=$dev gw=${gw:-direct}"
+}
+
+cleanup() {
+  [ "$CLEANED" = "1" ] && return 0
+  CLEANED=1
+  log "cleanup start (core=$CORE_PID mon=$MON_PID dev=$PHY_DEV gw=$PHY_GW)"
+
+  if [ -n "$MON_PID" ]; then
+    kill -TERM "$MON_PID" 2>/dev/null || true
+    kill -KILL "$MON_PID" 2>/dev/null || true
+  fi
+  stop_rpf
+
+  if [ -n "$CORE_PID" ] && kill -0 "$CORE_PID" 2>/dev/null; then
+    kill -TERM "$CORE_PID" 2>/dev/null || true
+    local i=0
+    while [ $i -lt 15 ]; do
+      kill -0 "$CORE_PID" 2>/dev/null || break
+      i=$((i+1))
+      sleep 0.2
+    done
+    if kill -0 "$CORE_PID" 2>/dev/null; then
+      kill -KILL "$CORE_PID" 2>/dev/null || true
+    fi
+    wait "$CORE_PID" 2>/dev/null || true
+  fi
+
+  # Closing fd 9 usually removes TUN automatically; clean up if lingering
+  if $IP link show "$IFACE" >/dev/null 2>&1; then
+    $IP link del "$IFACE" 2>/dev/null || true
+  fi
+
+  # Remove only SailProxy's own PBR rules and routing table
+  [ "$OWN_LOOKUP" = 0 ] || $IP -4 rule del pref "$PREF_LOOKUP" uidrange "$CUID-$CUID" lookup "$TABLE" || true
+  [ "$OWN_BLOCK4" = 0 ] || $IP -4 rule del pref "$PREF_BLOCK" uidrange "$CUID-$CUID" type unreachable || true
+  [ "$OWN_BLOCK6" = 0 ] || $IP -6 rule del pref "$PREF_BLOCK" uidrange "$CUID-$CUID" type unreachable || true
+  [ "$OWN_ROUTE" = 0 ] || $IP -4 route del default table "$TABLE" proto 186 || true
+
+  # Native-first default route restoration: wait for ConnMan to restore physical default
+  local restored=0 i=0 defline=""
+  while [ $i -lt 12 ]; do
+    defline=$($IP -4 route show default table main 2>/dev/null | grep -v "dev vpn" | head -1 || true)
+    if [ -n "$defline" ] && ! $IP -4 route show default table main 2>/dev/null | grep -q "dev $IFACE"; then
+      restored=1
+      break
+    fi
+    i=$((i+1))
+    sleep 0.5
+  done
+
+  if [ "$restored" = "1" ]; then
+    log "native default route intact: $defline"
+  else
+    log "native default route not yet confirmed; leaving main table to ConnMan"
+  fi
+
+  rm -rf "$CORE_DIR"
+  log "cleanup done"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# Capture baseline physical uplink BEFORE core/ConnMan switches routes
+UP_INFO=$(detect_uplink || true)
+PHY_DEV=$(printf '%s\n' "$UP_INFO" | awk '{print $1}')
+PHY_GW=$(printf '%s\n' "$UP_INFO" | awk '{print $2}')
+[ -n "$PHY_DEV" ] || { log "FATAL no active physical uplink"; exit 95; }
+
+# Prepare root-controlled runtime dir owned by sailproxy-core
+rm -rf "$CORE_DIR"
+mkdir -p "$CORE_DIR"
+READER=/usr/libexec/harbour-sailproxy/sp-stage-read
+"$READER" "$STAGE_UID" "$STAGE" config.yaml > "$CORE_DIR/config.yaml" || { log "FATAL stage config.yaml"; exit 92; }
+"$READER" "$STAGE_UID" "$STAGE" nodes.txt > "$CORE_DIR/nodes.txt"
+case $? in
+  0) ;;
+  3) rm -f "$CORE_DIR/nodes.txt" ;;
+  *) log "FATAL stage nodes.txt"; exit 92 ;;
+esac
+
+for g in geoip.metadb geosite.dat; do
+  [ -f "$GEODATA_SYS/$g" ] && [ ! -L "$GEODATA_SYS/$g" ] || { log "FATAL missing packaged geodata: $g"; exit 92; }
+  cp "$GEODATA_SYS/$g" "$CORE_DIR/$g" || exit 92
+done
+
+chown -R "$CUID:$CGID" "$CORE_DIR"
+chmod 0700 "$CORE_DIR"
+chmod 0600 "$CORE_DIR/config.yaml"
+[ -f "$CORE_DIR/nodes.txt" ] && chmod 0600 "$CORE_DIR/nodes.txt"
+
+# Parse external-controller port & secret from staged config.yaml (supports both quoted and unquoted YAML scalars)
+API_PORT=$(sed -nE 's/^["'\'']?external-controller["'\'']?:[[:space:]]*["'\'']?[^:]+:([0-9]+)["'\'']?.*$/\1/p' "$CORE_DIR/config.yaml" | head -1)
+API_SECRET=$(sed -nE 's/^["'\'']?secret["'\'']?:[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*$/\1/p' "$CORE_DIR/config.yaml" | head -1)
+[ -n "$API_PORT" ] && [ -n "$API_SECRET" ] || { log "FATAL missing api endpoint or secret in config.yaml"; exit 92; }
+
+# Arm per-uid PBR (fail-closed)
+RULES4=$($IP -4 rule show) || exit 95
+RULES6=$($IP -6 rule show) || exit 95
+if printf '%s\n' "$RULES4" "$RULES6" | grep -Eq '^(10010|10011):'; then
+  log "FATAL PBR priorities already occupied"; exit 95
+fi
+# Refuse a table already in use, including non-default routes.
+EXISTING_ROUTES=$($IP -4 route show table "$TABLE" 2>/dev/null) || :
+if [ -n "$EXISTING_ROUTES" ]; then
+  log "FATAL PBR table already occupied"; exit 95
+fi
+# Install terminal rules first; never launch the core with partial protection.
+$IP -4 rule add pref "$PREF_BLOCK" uidrange "$CUID-$CUID" type unreachable || exit 95
+OWN_BLOCK4=1
+$IP -6 rule add pref "$PREF_BLOCK" uidrange "$CUID-$CUID" type unreachable || exit 95
+OWN_BLOCK6=1
+apply_pbr_route "$PHY_DEV" "$PHY_GW" add || exit 95
+OWN_ROUTE=1
+$IP -4 rule add pref "$PREF_LOOKUP" uidrange "$CUID-$CUID" lookup "$TABLE" || exit 95
+OWN_LOOKUP=1
+
+start_rpf "$PHY_DEV" || { log "FATAL cannot manage uplink rp_filter"; exit 95; }
+
+# Launch mihomo via canonical handover (TUN fd 9 -> drop to sailproxy-core -> exec mihomo)
+"$HANDOVER" "$IFACE" "$CORE_DIR" &
+CORE_PID=$!
+
+# Wait for handover to exec into mihomo
+CPID=
+i=0
+while [ $i -lt 30 ]; do
+  if [ "$(cat "/proc/$CORE_PID/comm" 2>/dev/null)" = "mihomo" ]; then
+    CPID=$CORE_PID
+    break
+  fi
+  kill -0 "$CORE_PID" 2>/dev/null || { log "FATAL handover exited early"; exit 1; }
+  i=$((i+1))
+  sleep 0.5
+done
+[ -n "$CPID" ] || { log "FATAL handover did not become mihomo"; exit 20; }
+
+# Wait for mihomo HTTP API readiness
+i=0
+API_OK=0
+while [ $i -lt 40 ]; do
+  if curl -sf --noproxy '*' --max-time 1 -H "Authorization: Bearer $API_SECRET" \
+       "http://127.0.0.1:$API_PORT/version" >/dev/null 2>&1; then
+    API_OK=1
+    log "api-ready after ${i} ticks"
+    break
+  fi
+  kill -0 "$CPID" 2>/dev/null || { log "FATAL mihomo died before API ready"; exit 1; }
+  i=$((i+1))
+  sleep 0.5
+done
+[ "$API_OK" = "1" ] || { log "FATAL mihomo API timeout"; exit 20; }
+
+# Hard Runtime Gate (matches round-3 acceptance baseline)
+G_UID=$(awk '/^Uid:/{print $2}' "/proc/$CPID/status" 2>/dev/null || true)
+G_CAP=$(awk '/^CapEff/{print $2}' "/proc/$CPID/status" 2>/dev/null || true)
+G_TUN=0
+n=0
+while [ $n -lt 10 ]; do
+  if $IP link show "$IFACE" >/dev/null 2>&1; then G_TUN=1; break; fi
+  n=$((n+1))
+  sleep 0.5
+done
+log "GATE uid=$G_UID cap=$G_CAP iface=$IFACE iface_present=$G_TUN expect_uid=$CUID"
+[ "$G_UID" = "$CUID" ] || { log "GATE_FAIL uid=$G_UID"; exit 20; }
+[ "$G_CAP" = "0000000000000000" ] || { log "GATE_FAIL CapEff=$G_CAP"; exit 20; }
+[ "$G_TUN" = "1" ] || { log "GATE_FAIL iface $IFACE absent"; exit 20; }
+$IP -4 rule show | grep -q "uidrange $CUID-$CUID lookup $TABLE" || { log "GATE_FAIL missing PBR lookup rule"; exit 20; }
+$IP -4 rule show | grep -q "uidrange $CUID-$CUID unreachable" || { log "GATE_FAIL missing fail-closed rule"; exit 20; }
+log "GATE_PASS"
+
+# Notify ConnMan READY
+if [ -n "${CONNMAN_BUSNAME:-}" ] && [ -n "${CONNMAN_PATH:-}" ]; then
+  $BUSCTL --expect-reply=no call "$CONNMAN_BUSNAME" "$CONNMAN_PATH" \
+    "${CONNMAN_INTERFACE:-net.connman.Task}" notify && log "NOTIFY ok" || log "NOTIFY fail"
+fi
+
+# Start network-switch monitor: keeps table 251 tracking active physical uplink
+(
+  CUR_DEV="$PHY_DEV"
+  CUR_GW="$PHY_GW"
+  while kill -0 "$CPID" 2>/dev/null; do
+    sleep 2
+    NEW_INFO=$(detect_uplink || true)
+    NEW_DEV=$(printf '%s\n' "$NEW_INFO" | awk '{print $1}')
+    NEW_GW=$(printf '%s\n' "$NEW_INFO" | awk '{print $2}')
+    # A probe that lost the gateway for the same interface is not a real uplink change;
+    # never overwrite a known working gateway with an empty one.
+    if [ "$NEW_DEV" = "$CUR_DEV" ] && [ -n "$CUR_GW" ] && [ -z "$NEW_GW" ]; then
+      continue
+    fi
+    if [ -n "$NEW_DEV" ] && [ -z "$NEW_GW" ] && [ -z "$CUR_GW" ]; then
+      continue
+    fi
+    if [ "$NEW_DEV" != "$CUR_DEV" ] || [ "$NEW_GW" != "$CUR_GW" ]; then
+      log "uplink changed: ${CUR_DEV:-none}(${CUR_GW:-none}) -> ${NEW_DEV:-none}(${NEW_GW:-none})"
+      if [ "$NEW_DEV" != "$CUR_DEV" ]; then
+        apply_pbr_route '' ''
+        stop_rpf
+        if [ -n "$NEW_DEV" ] && ! start_rpf "$NEW_DEV"; then
+          log "uplink reverse-path setup failed; fail-closed, will retry"
+          CUR_DEV=''; CUR_GW=''
+          continue
+        fi
+      fi
+      if apply_pbr_route "$NEW_DEV" "$NEW_GW"; then
+        CUR_DEV="$NEW_DEV"
+        CUR_GW="$NEW_GW"
+      else
+        # Do not keep using a stale uplink after an unsuccessful switch.
+        apply_pbr_route '' ''
+        log "uplink update failed; fail-closed, will retry"
+      fi
+    fi
+  done
+) &
+MON_PID=$!
+
+wait "$CORE_PID" 2>/dev/null
+RC=$?
+log "core exited rc=$RC"
+exit $RC

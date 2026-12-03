@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sailproxy
+Exec=harbour-sailproxy
+Icon=harbour-sailproxy
+X-Nemo-Application-Type=silica-qt5
+
+[X-Sailjail]
+OrganizationName=org.sailproxy
+ApplicationName=harbour-sailproxy
+Permissions=Internet;Documents;Downloads;Camera;SailProxyVpn;

@@ -1,0 +1,6 @@
+# x-sailjail-description = Control SailProxy VPN
+# x-sailjail-long-description = Request authorization to connect and disconnect only your SailProxy VPN configuration.
+dbus-system.talk org.sailproxy.VpnControl
+dbus-system.call org.sailproxy.VpnControl=org.sailproxy.VpnControl.Connect@/org/sailproxy/VpnControl
+dbus-system.call org.sailproxy.VpnControl=org.sailproxy.VpnControl.Disconnect@/org/sailproxy/VpnControl
+dbus-system.call org.sailproxy.VpnControl=org.sailproxy.VpnControl.Status@/org/sailproxy/VpnControl

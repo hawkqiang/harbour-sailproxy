@@ -1,0 +1,17 @@
+[Unit]
+Description=Sailproxy headless local proxy
+StartLimitIntervalSec=30
+StartLimitBurst=2
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/harbour-sailproxy --background
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=7s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

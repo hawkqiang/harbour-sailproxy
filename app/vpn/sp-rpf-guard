@@ -1,0 +1,25 @@
+#!/bin/sh
+# Own one interface setting for the life of the VPN task. This runs independently
+# of connman-vpnd so even a SIGKILL of the VPN task does not leave it changed.
+set -eu
+dev=$1
+owner=$2
+started=$3
+case "$dev" in ''|all|default|lo|vpn*|*[!a-zA-Z0-9_.-]*) exit 1 ;; esac
+key=/proc/sys/net/ipv4/conf/$dev/rp_filter
+idx=$(cat "/sys/class/net/$dev/ifindex")
+old=$(cat "$key")
+case "$old" in 0|1|2) ;; *) exit 1 ;; esac
+same_link() { [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$idx" ]; }
+alive() { [ "$(awk '{print $22}' "/proc/$owner/stat" 2>/dev/null)" = "$started" ]; }
+restore() {
+  if [ "$old" != 2 ] && same_link && [ "$(cat "$key")" = 2 ]; then
+    printf '%s\n' "$old" > "$key"
+  fi
+}
+trap restore EXIT
+trap 'exit 0' INT TERM
+alive && same_link || exit 1
+printf '2\n' > "$key"
+/usr/bin/systemd-notify --ready
+while alive && same_link; do sleep 1; done

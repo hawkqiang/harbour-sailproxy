@@ -1,0 +1,17 @@
+[Unit]
+Description=SailProxy scoped VPN controller
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.sailproxy.VpnControl
+ExecStart=/usr/libexec/harbour-sailproxy/sp-vpn-broker
+User=root
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
